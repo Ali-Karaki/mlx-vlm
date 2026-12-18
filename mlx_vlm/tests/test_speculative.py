@@ -4229,6 +4229,55 @@ def test_speculative_prefill_filter_keeps_hidden_chunks_aligned():
     assert prefill.chunks == []
 
 
+@parametrize("chunks", [(12,), (3, 5, 3, 1), (10, 2)])
+def test_glimmer_dflash2_prefill_bounds_features_and_preserves_positions(chunks):
+    mx.random.seed(42)
+    target = dflash_target("glimmer-dflash2")
+    draft = dflash_drafter("glimmer-dflash2")
+    prefill = speculative.SpeculativePrefill("dflash", draft)
+    features = [mx.random.normal((2, 12, 16)) for _ in range(2)]
+    start = 0
+    for size in chunks:
+        output = NS(hidden_states=[h[:, start : start + size] for h in features])
+        start += size
+        if start < 12:
+            prefill.append(output)
+            assert sum(chunk[0].shape[1] for chunk in prefill.chunks) <= 7
+    result = prefill.finish(output)
+    equal(result.hidden_states, [h[:, -7:] for h in features])
+    assert not prefill.chunks
+
+    cache = BatchKVCache([0, 7])
+    kv = mx.zeros((2, 1, 12, 4))
+    cache.update_and_fetch(kv, kv)
+    batch = speculative.make_speculative_batch(
+        target,
+        draft,
+        [cache],
+        speculative.speculative_hidden_state("dflash", result),
+        draft_kind="dflash",
+        first_bonus=mx.array([1, 2]),
+        sampler=greedy,
+        greedy_sampling=True,
+    )
+    assert [row.shape[1] for row in batch.hidden] == [7, 5]
+    for caches, start in zip(batch.draft_caches, (5, 0)):
+        assert all(c.offset == start for c in caches)
+    batch_tokens = draft.draft_batch(
+        [1, 2], batch.hidden, batch.draft_caches, 3, greedy, mx.int32
+    )
+    full = mx.concatenate(features, axis=-1)
+    for i, length in enumerate([12, 5]):
+        reference = draft.make_cache()
+        tokens = draft.draft_block(
+            i + 1, full[i : i + 1, -length:], reference, 3, greedy
+        )
+        equal(batch_tokens[i], tokens[0])
+        for actual, expected in zip(batch.draft_caches[i], reference):
+            assert actual.offset == expected.offset == length
+            equal(actual.state, expected.state, atol=2e-5, rtol=2e-5)
+
+
 @parametrize("padding", [[5, 0], [5, 5]])
 def test_padded_prefill_chunks(padding):
     lm, cfg = language("qwen")

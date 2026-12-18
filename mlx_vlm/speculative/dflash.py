@@ -307,6 +307,26 @@ def unpad_hidden(hidden, cache):
     ]
 
 
+def _position_draft_caches(draft, prompt_cache, draft_caches, hidden_rows):
+    """Keep absolute positions when prefill retained only a draft window."""
+    if getattr(draft, "prefill_context_limit", None) is None:
+        return
+    offsets = next(
+        (c.offset for c in prompt_cache if getattr(c, "offset", None) is not None), None
+    )
+    if offsets is None:
+        return
+    lengths = (
+        offsets.reshape(-1).tolist()
+        if isinstance(offsets, mx.array)
+        else [offsets] * len(draft_caches)
+    )
+    for row, cache, length in zip(hidden_rows, draft_caches, lengths):
+        start = max(0, length - row.shape[1])
+        for entry in cache:
+            entry.offset = start
+
+
 class DFlashBatch:
     """Own each request's draft state and one shared, mutable target batch.
 
@@ -343,6 +363,7 @@ class DFlashBatch:
             draft, enabled=not greedy and not self.positioned_sampling
         )
         self.draft_caches = [draft.make_cache() for _ in self.bonus]
+        _position_draft_caches(draft, cache, self.draft_caches, self.hidden)
 
     @property
     def state(self):
@@ -558,6 +579,7 @@ def _dflash_rounds(
             int(hidden.shape[1]), block_total
         )
     draft_cache = draft_model.reset(model)
+    _position_draft_caches(draft_model, prompt_cache, [draft_cache], [hidden])
     with mx.stream(generation_stream):
         _reserve_dflash_target_cache(prompt_cache, block_total)
     positioned_sampling = _supports_positioned_target_sampling(sampler)
@@ -761,6 +783,7 @@ def _dflash_rounds_batch(
                 h[:, -min(h.shape[1], n) :] for h, n in zip(hidden_by_orig, lengths)
             ]
 
+    _position_draft_caches(draft_model, prompt_cache, draft_caches, hidden_by_orig)
     total_emitted = sum(emitted)
 
     while len(active_idx) > 0:

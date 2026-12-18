@@ -162,7 +162,7 @@ class DFlash2DraftModel(DFlashDraftModel):
     def __init__(self, config: DFlash2Config):
         super().__init__(config)
         self.candidate_selector = CandidateSelector(config)
-        self._context_limit = (
+        self.prefill_context_limit = (
             config.sliding_window - 1
             if all(t == "sliding_attention" for t in config.layer_types)
             else None
@@ -171,9 +171,12 @@ class DFlash2DraftModel(DFlashDraftModel):
     def _window_context(self, hidden, cache):
         # Glimmer 1.5 uses sliding attention in every draft layer. Project only
         # the context those layers will keep, preserving absolute RoPE positions.
-        if self._context_limit is None or hidden.shape[1] <= self._context_limit:
+        if (
+            self.prefill_context_limit is None
+            or hidden.shape[1] <= self.prefill_context_limit
+        ):
             return hidden
-        skip = hidden.shape[1] - self._context_limit
+        skip = hidden.shape[1] - self.prefill_context_limit
         for entry in cache:
             entry.offset += skip
         return hidden[:, skip:]
