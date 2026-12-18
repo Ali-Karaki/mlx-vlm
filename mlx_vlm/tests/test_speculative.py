@@ -824,7 +824,15 @@ def test_dspark_admits_requests_while_batch_is_active(cancel, sampling, phased, 
 
 @parametrize(
     "family",
-    ["dflash2", "ricursive-dflash2", "dspark-lfm2", "mistral", "gemma", "inkling2"],
+    [
+        "dflash2",
+        "ricursive-dflash2",
+        "glimmer-dflash2",
+        "dspark-lfm2",
+        "mistral",
+        "gemma",
+        "inkling2",
+    ],
 )
 @parametrize("pause_after", [1, 8])
 @parametrize("sampling", [False, True])
@@ -859,18 +867,18 @@ def test_speculative_row_resume_preserves_state_and_other_requests(
     )
     prompts = [[1, 3, 5, 7], [2, 4]]
     outputs = [[], []]
-    embed = getattr(target.model, "embed", target.model.embed_tokens)
+
+    def embed(ids):
+        if family == "glimmer-dflash2":
+            return target.model.embed_norm(target.model.embed_tokens(ids))
+        project = getattr(target.model, "embed", target.model.embed_tokens)
+        return project(ids) * getattr(target.model, "embed_scale", 1)
+
     generator.insert(
         prompts,
         max_tokens=32,
         resumable=True,
-        prompt_kwargs=[
-            {
-                "inputs_embeds": embed(mx.array([p]))
-                * getattr(target.model, "embed_scale", 1)
-            }
-            for p in prompts
-        ],
+        prompt_kwargs=[{"inputs_embeds": embed(mx.array([p]))} for p in prompts],
     )
 
     def step():
@@ -2185,11 +2193,60 @@ def test_glimmer_dflash2_window_matches_full_context_projection():
         equal(actual.state, expected.state, atol=2e-5, rtol=2e-5)
 
 
+def test_glimmer_acceptance_requires_per_row_caches():
+    model = dflash_target("glimmer-dflash2").language_model
+    uniform = module("speculative.common")._requires_uniform_batch_acceptance
+    draft = dflash_drafter("glimmer-dflash2")
+    batch = _make_cache(model, [0, 3])
+    assert not uniform(draft, model, batch)
+    assert uniform(draft, model, model.make_cache())
+    batch[model.model.full_attention_idx] = module("models.cache").BatchKVCache([0, 3])
+    assert uniform(draft, model, batch)
+
+
+def test_glimmer_nvfp4_batch_block_ceiling(monkeypatch):
+    draft = dflash_drafter("glimmer-dflash2")
+    choose = module("speculative.dflash")._dflash_next_block_size
+    draft.accept_lens = draft.draft_lens = [2] * 8
+    monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
+    monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+    assert choose(draft, 5, 128, batch_size=8) == 5
+    draft.lm_head = NS(mode="nvfp4")
+    assert choose(draft, 5, 128, batch_size=8) == 4
+    assert choose(draft, 5, 128, batch_size=4) == 5
+    assert choose(draft, 5, 2, batch_size=8) == 2
+
+
+@parametrize("prefix,length", [(19, 3), (2048, 5), (8192, 4), (8192, 5)])
+def test_glimmer_verify_attention_preserves_per_row_masks(prefix, length):
+    glimmer = module("models.muse_glimmer.language")
+    mx.random.seed(123)
+    q = mx.random.normal((2, 32, length, 128))
+    k, v = mx.random.normal((2, 2, 2, prefix + length, 128))
+    scale = 128**-0.5
+    mask = glimmer.create_causal_mask(
+        length, offset=prefix, left_padding=mx.array([0, 5])
+    )
+    for m in (mask, "causal"):
+        actual = glimmer._verify_attention(q, k, v, scale, m)
+        expected = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=m)
+        equal(actual, expected, atol=3e-5, rtol=3e-5)
+
+
 @parametrize("prefix,padding", [(0, 0), (3, 0), (3, 2), (9, 0), (9, 2)])
-def test_ricursive_ragged_verification_matches_independent_requests(prefix, padding):
+@parametrize("family", ["ricursive-dflash2", "glimmer-dflash2"])
+def test_ragged_verification_matches_independent_requests(prefix, padding, family):
     mx.random.seed(127)
-    model = dflash_target("ricursive-dflash2").language_model
+    model = dflash_target(family).language_model
     model.set_dtype(mx.float32)
+    capture = [0, 2, 4] if family == "ricursive-dflash2" else [0, 1]
+
+    def visible_state(entry):
+        # A block append can temporarily retain extra, masked window entries.
+        if family == "glimmer-dflash2" and hasattr(entry, "max_size"):
+            return tuple(x[..., -entry.max_size :, :] for x in entry.state)
+        return entry.state
+
     cache = _make_cache(model, [0, padding])
     if prefix:
         mx.eval(model(mx.random.randint(1, 30, (2, prefix)), cache=cache).logits)
@@ -2208,7 +2265,7 @@ def test_ricursive_ragged_verification_matches_independent_requests(prefix, padd
             ]
             expected.append(mx.concatenate(outputs, axis=1))
         actual = model(
-            ids, cache=cache, capture_layer_ids=[0, 2, 4], speculative_verify=True
+            ids, cache=cache, capture_layer_ids=capture, speculative_verify=True
         )
         equal(actual.logits, mx.concatenate(expected), atol=3e-5, rtol=3e-5)
         actual.gdn_states.commit(accepted)
@@ -2218,7 +2275,7 @@ def test_ricursive_ragged_verification_matches_independent_requests(prefix, padd
             for a, e in zip(cache, row):
                 a, e = a.extract(i), e.extract(0)
                 assert a.offset == e.offset
-                equal(a.state, e.state, atol=3e-5, rtol=3e-5)
+                equal(visible_state(a), visible_state(e), atol=3e-5, rtol=3e-5)
 
 
 @parametrize("window", [None, 8])

@@ -168,6 +168,18 @@ class DFlash2DraftModel(DFlashDraftModel):
             else None
         )
 
+    def choose_batch_block_ceiling(self, batch_size, ceiling):
+        # The Glimmer 1.5 assistant shares the target's output projection.
+        # Crossing 32 flattened rows adds another NVFP4 matrix tile on Metal.
+        if (
+            self.prefill_context_limit is not None
+            and getattr(self.lm_head, "mode", None) == "nvfp4"
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+        ):
+            return min(ceiling, max(self.dflash_min_block_size, 32 // batch_size))
+        return ceiling
+
     def _window_context(self, hidden, cache):
         # Glimmer 1.5 uses sliding attention in every draft layer. Project only
         # the context those layers will keep, preserving absolute RoPE positions.
