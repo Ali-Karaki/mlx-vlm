@@ -162,6 +162,21 @@ class DFlash2DraftModel(DFlashDraftModel):
     def __init__(self, config: DFlash2Config):
         super().__init__(config)
         self.candidate_selector = CandidateSelector(config)
+        self._context_limit = (
+            config.sliding_window - 1
+            if all(t == "sliding_attention" for t in config.layer_types)
+            else None
+        )
+
+    def _window_context(self, hidden, cache):
+        # Glimmer 1.5 uses sliding attention in every draft layer. Project only
+        # the context those layers will keep, preserving absolute RoPE positions.
+        if self._context_limit is None or hidden.shape[1] <= self._context_limit:
+            return hidden
+        skip = hidden.shape[1] - self._context_limit
+        for entry in cache:
+            entry.offset += skip
+        return hidden[:, skip:]
 
     def validate_target_compatibility(self, target_model) -> None:
         validate_dflash_target(self.config, target_model, "DFlash2")
@@ -199,6 +214,7 @@ class DFlash2DraftModel(DFlashDraftModel):
             (len(anchors), count), int(self.config.mask_token_id), dtype=token_dtype
         )
         x = self._embed_input_tokens(mx.concatenate([anchor[:, None], masks], axis=1))
+        hidden = [self._window_context(h, c) for h, c in zip(hidden, caches)]
         context = self.hidden_norm(self.fc(mx.concatenate(hidden, axis=1)))
         boundaries, offset = [], 0
         for segment in hidden[:-1]:
@@ -249,6 +265,7 @@ class DFlash2DraftModel(DFlashDraftModel):
             dtype=token_dtype,
         )
         draft_inputs = mx.concatenate([anchor[:, None], masks], axis=1)
+        hidden = self._window_context(hidden, cache)
         draft_hidden = self._hidden(draft_inputs, hidden, cache)[:, 1:]
         return self.candidate_selector.select(
             draft_hidden,

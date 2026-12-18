@@ -2134,8 +2134,8 @@ def test_ricursive_dflash_verification_and_rotating_rollback(
         )
 
 
-@parametrize("family", ["dflash2", "ricursive-dflash2"])
-@parametrize("batch", [1, 2, 4])
+@parametrize("family", ["dflash2", "ricursive-dflash2", "glimmer-dflash2"])
+@parametrize("batch", [1, 2, 4, 8])
 def test_dflash2_batched_drafting_keeps_independent_caches(family, batch):
     mx.random.seed(103)
     target, draft = dflash_target(family), dflash_drafter(family)
@@ -2167,6 +2167,22 @@ def test_dflash2_batched_drafting_keeps_independent_caches(family, batch):
             for actual_cache, expected_cache in zip(actual_row, expected_row):
                 assert actual_cache.offset == expected_cache.offset
                 equal(actual_cache.state, expected_cache.state, atol=2e-5, rtol=2e-5)
+
+
+def test_glimmer_dflash2_window_matches_full_context_projection():
+    mx.random.seed(104)
+    draft = dflash_drafter("glimmer-dflash2")
+    draft.bind(dflash_target("glimmer-dflash2"))
+    width = draft.config.hidden_size * len(draft.config.target_layer_ids)
+    hidden = mx.random.normal((1, 31, width))
+    reference, windowed = draft.make_cache(), draft.make_cache()
+    # The unmodified attention layers trim the context after projection.
+    inputs = mx.array([[1, draft.config.mask_token_id, draft.config.mask_token_id]])
+    draft._hidden(inputs, hidden, reference)
+    draft.draft_block(1, hidden, windowed, 3, greedy)
+    for actual, expected in zip(windowed, reference):
+        assert actual.offset == expected.offset == hidden.shape[1]
+        equal(actual.state, expected.state, atol=2e-5, rtol=2e-5)
 
 
 @parametrize("prefix,padding", [(0, 0), (3, 0), (3, 2), (9, 0), (9, 2)])
