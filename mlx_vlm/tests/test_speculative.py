@@ -2217,6 +2217,29 @@ def test_glimmer_nvfp4_batch_block_ceiling(monkeypatch):
     assert choose(draft, 5, 2, batch_size=8) == 2
 
 
+def test_glimmer_short_single_verification_preserves_attention(monkeypatch):
+    glimmer = module("models.muse_glimmer.language")
+    args = glimmer.TextConfig(
+        **values(
+            "glimmer",
+            num_attention_heads=16,
+            num_key_value_heads=1,
+            head_dim=128,
+            layer_types=["sliding_attention", "full_attention"],
+            layer_rope_theta=[10000.0, 0],
+        )
+    )
+    attention = glimmer.Attention(args, 1)
+    attention.set_dtype(mx.bfloat16)
+    x = mx.random.normal((1, 4, args.hidden_size)).astype(mx.bfloat16)
+    grouped = Mock(wraps=glimmer._verify_attention)
+    monkeypatch.setattr(glimmer, "_verify_attention", grouped)
+    expected = attention(x, mask="causal")
+    actual = attention(x, mask="causal", verify_block=True)
+    assert mx.array_equal(actual, expected).item()
+    grouped.assert_not_called()
+
+
 @parametrize("prefix,length", [(19, 3), (2048, 5), (8192, 4), (8192, 5)])
 def test_glimmer_verify_attention_preserves_per_row_masks(prefix, length):
     glimmer = module("models.muse_glimmer.language")

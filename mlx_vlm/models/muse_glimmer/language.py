@@ -141,6 +141,7 @@ class Attention(nn.Module):
         self.qk_scale_factor = args.qk_scale_factor
         self.use_rope = bool(args.layer_rope_theta[layer_idx])
         self.is_sliding = args.layer_types[layer_idx] == "sliding_attention"
+        self.sliding_window = args.sliding_window
 
         dim = args.hidden_size
         self.q_proj = nn.Linear(
@@ -213,6 +214,9 @@ class Attention(nn.Module):
             and self.n_heads == 16 * self.n_kv_heads
             and self.head_dim == 128
             and isinstance(keys, mx.array)
+            # Preserve the original BF16 reduction for short single requests.
+            # Grouping changes rounding and can flip a close greedy choice.
+            and (batch > 1 or keys.shape[2] > self.sliding_window)
             and not hasattr(cache, "bits")
             and mx.default_device() == mx.gpu
             and mx.metal.is_available()
