@@ -7,6 +7,7 @@ from ..activations import swiglu
 from ..base import (
     LanguageModelOutput,
     create_attention_mask,
+    project_logits,
     scaled_dot_product_attention,
 )
 from ..cache import KVCache, RotatingKVCache
@@ -324,7 +325,10 @@ class LanguageModel(nn.Module):
             capture_layer_ids=capture_layer_ids,
             hidden_sink=hidden_sink,
         )
-        logits = self.lm_head(hidden_states) * self.output_multiplier
+        logits = project_logits(
+            hidden_states, self.lm_head, kwargs.get("logits_to_keep")
+        )
+        logits = logits * self.output_multiplier
         softcap = self.final_logit_softcapping
         logits = mx.tanh(logits / softcap) * softcap
         return LanguageModelOutput(logits=logits, hidden_states=hidden_sink)

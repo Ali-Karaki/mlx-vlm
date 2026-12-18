@@ -1788,7 +1788,12 @@ def dflash_target(family):
                 layer_types=["sliding_attention", "full_attention"],
                 layer_rope_theta=[10000.0, 0],
             ),
-            vision_config=DATA["glimmer_vision"],
+            vision_config=DATA["glimmer_vision"]
+            | (
+                dict(use_ij_pos_encoding=True, video_compression_ratio=4)
+                if family == "glimmer-dflash2"
+                else {}
+            ),
             image_token_id=7,
             video_token_id=6,
             out_hidden_size=32,
@@ -1810,7 +1815,7 @@ def dflash_drafter(family):
     arch, name = get_model_and_args(config)
     expected = (
         "dflash2"
-        if family in ("dflash2", "ricursive-dflash2")
+        if family.endswith("dflash2")
         else "muse_glimmer_assistant" if family == "glimmer" else "dspark"
     )
     assert name == expected
@@ -1981,6 +1986,7 @@ def generated(target, drafter=None, *, seed=41, temperature=0, prefill_step_size
     [
         "dflash2",
         "ricursive-dflash2",
+        "glimmer-dflash2",
         "glimmer",
         "dspark-lfm2",
         "dspark-lfm2-moe",
@@ -2002,6 +2008,22 @@ def test_generation_and_request_reset(family, temperature, seed):
         assert 999 not in drafter.accept_lens + drafter.draft_lens
         drafter.accept_lens.append(999)
         drafter.draft_lens.append(999)
+
+
+def test_muse_glimmer_dflash2_keeps_full_capture_with_last_logit():
+    mx.random.seed(37)
+    target = dflash_target("glimmer-dflash2")
+    draft = dflash_drafter("glimmer-dflash2")
+    draft.bind(target)
+    assert draft.embed_tokens is target.language_model.model.embed_tokens
+    assert draft.lm_head is target.language_model.lm_head
+    ids = mx.array([[1, 2, 3]])
+    output = target(
+        ids, capture_layer_ids=draft.config.target_layer_ids, logits_to_keep=1
+    )
+    assert output.logits.shape == (1, 1, 64)
+    assert [h.shape for h in output.hidden_states] == [(1, 3, 16)] * 2
+    assert generated(target, draft, prefill_step_size=2) == generated(target)
 
 
 def test_ricursive_dflash_capture_order_and_shared_weights():
@@ -3058,7 +3080,15 @@ def test_split_and_requantize_checkpoint(tmp_path, family, quant):
 
 
 @parametrize(
-    "family", ["dflash2", "ricursive-dflash2", "glimmer", "dspark-lfm2", "dspark-qwen"]
+    "family",
+    [
+        "dflash2",
+        "ricursive-dflash2",
+        "glimmer-dflash2",
+        "glimmer",
+        "dspark-lfm2",
+        "dspark-qwen",
+    ],
 )
 def test_checkpoint_routing_and_validation(tmp_path, family):
     settings = dflash_config(family)
