@@ -12,8 +12,12 @@ from transformers.image_processing_utils import ImageProcessingMixin
 from transformers.processing_utils import ProcessorMixin
 
 from ..base import install_auto_processor_patch, load_chat_template, to_mlx
+from ..muse_spark.processing_muse_spark import (
+    _extract_final_channel,
+    expand_media,
+    video_replacements,
+)
 from ..muse_spark.video_processing import MuseSparkVideoProcessor
-from ..muse_utils import _extract_final_channel, expand_media, video_replacements
 from .config import ModelConfig, video_pool_factor
 
 
