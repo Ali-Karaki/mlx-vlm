@@ -3956,6 +3956,25 @@ def test_hybrid_prefix_generation(prefix_manager, model_name, tier, path):
     assert mx.array_equal(mx.argmax(cold, axis=-1), mx.argmax(warm, axis=-1)).item()
 
 
+def test_legacy_disk_prefix_joins_ragged_batch(managers, monkeypatch):
+    monkeypatch.setenv("APC_DISK_MIN_FREE_RAM_GB", "0")
+    monkeypatch.setenv("APC_EXACT_MIN_TOKENS", "1")
+    # Glimmer used plain KVCache for full attention before per-row rollback.
+    legacy = filled(C.KVCache(), 16)
+    restored, _ = disk_roundtrip(managers, list(range(16)), [legacy])
+    warm, _ = warm_exact([restored], [16])
+    active = filled(C.RaggedKVCache(), 8)
+    live, _ = warm_exact([[active]], [8])
+
+    (merged,) = _extend_cache(live, warm)
+    assert merged.offset.tolist() == [8, 16]
+    same_arrays(merged.extract(0).state, active.state)
+    same_arrays(merged.extract(1).state, legacy.state)
+
+
+@parametrize(
+    "cold_type,warm_idx", [(C.KVCache, 0), (C.RaggedKVCache, 0), (C.RaggedKVCache, 1)]
+)
 @parametrize(
     "kind,bits,split",
     [
@@ -3965,7 +3984,9 @@ def test_hybrid_prefix_generation(prefix_manager, model_name, tier, path):
         ("turbo", 3.5, True),
     ],
 )
-def test_packed_disk_and_batch(kind, bits, split, managers, monkeypatch):
+def test_packed_disk_and_batch(
+    kind, bits, split, cold_type, warm_idx, managers, monkeypatch
+):
     monkeypatch.setenv("APC_EXACT_CACHE_ENTRIES", "0")
     kwargs = {"bits": bits} | ({"key_bits": bits, "value_bits": bits} if split else {})
     source = filled(batch_cache(kind, **kwargs))
@@ -3986,9 +4007,13 @@ def test_packed_disk_and_batch(kind, bits, split, managers, monkeypatch):
     same_arrays(restored[0].state, snapshot[0].state)
     scheme = "uniform" if kind == "uniform" else "turboquant"
     config = dict(group_size=32, scheme=scheme, **kwargs)
-    warm, count = warm_exact([restored, [C.KVCache()]], [32, 0], kv_quant_config=config)
+    rows, lengths = [[cold_type()]], [0]
+    rows.insert(warm_idx, restored)
+    lengths.insert(warm_idx, 32)
+    warm, count = warm_exact(rows, lengths, kv_quant_config=config)
     assert count == 32 and type(warm[0]) is type(source)
-    same_arrays(warm[0].extract(0).state, expected.state)
+    assert warm[0].offset.tolist() == lengths
+    same_arrays(warm[0].extract(warm_idx).state, expected.state)
     if kind == "turbo":
         mx.eval(warm[0].update_and_fetch(*kv(1, batch=2)))
         assert warm[0]._idx == 33

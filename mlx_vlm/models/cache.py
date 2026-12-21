@@ -328,6 +328,15 @@ def _dequantize_uniform(keys_tuple, values_tuple, length, group_size, bits):
     return keys, values
 
 
+def _is_empty_dense_kv_cache(row):
+    """Fresh, unquantized rows that can join a packed prefix without conversion."""
+    return (
+        type(row) in (KVCache, RaggedKVCache)
+        and row.keys is None
+        and row.values is None
+    )
+
+
 class QuantizedKVCache(_BaseCache):
     step = 256
 
@@ -455,14 +464,11 @@ class QuantizedKVCache(_BaseCache):
         if not rows or len(rows) != len(prefix_lens):
             return None
 
-        def is_cold_empty(row):
-            return type(row) is KVCache and row.keys is None and row.values is None
-
         for row in rows:
             if isinstance(row, QuantizedKVCache):
                 if row.group_size != self.group_size or row.bits != self.bits:
                     return None
-            elif not is_cold_empty(row):
+            elif not _is_empty_dense_kv_cache(row):
                 return None
 
         prefix_lens = [int(length) for length in prefix_lens]
@@ -1957,6 +1963,9 @@ class RaggedKVCache(KVCache):
         return RaggedBatchKVCache.merge(caches)
 
     def prefix_cache_merge(self, rows, prefix_lens):
+        # Leave packed prefixes to their own adapter, even when a cold row comes first.
+        if not all(type(row) in (KVCache, RaggedKVCache) for row in rows):
+            return None
         return self.merge(rows)
 
 
@@ -2001,7 +2010,7 @@ class RaggedBatchKVCache(BatchKVCache):
 
     def extend(self, other):
         super().extend(other)
-        self._ragged = self._ragged or other._ragged
+        self._ragged = self._ragged or getattr(other, "_ragged", False)
 
     def extract(self, idx):
         result = self.single_type()
